@@ -28,6 +28,7 @@ import time
 
 from ivis.logger import logger
 from ivis.utils import dunits, dutils
+from ivis.utils.weighting import apply_briggs, local_cell_lambda
 from ivis.optim.solvers import (
     optimize_scipy_lbfgsb,
     optimize_torch_cg,
@@ -47,9 +48,12 @@ class Imager3D:
     def __init__(self, vis_data, pb, grid, sd, beam_sd, hdr,
                  init_params, max_its, lambda_sd, positivity,
                  cost_device="auto", optim_device="auto", beam_workers=0,
-                 positivity_floor=None, positivity_floor_warmup_iterations=None):
+                 positivity_floor=None, positivity_floor_warmup_iterations=None,
+                 briggs_robust=None, briggs_mode="block"):
 
-        self.vis_data = vis_data
+        # Briggs (robust) weighting is a reweighting of the data, not part of a model: it only rewrites sigma_I, through which every model uses the weights.
+        # None = natural weighting (unchanged). The uv cell is that of the local NUFFT image (the beam images in pb), not a parameter.
+        self.vis_data = vis_data if briggs_robust is None else apply_briggs(vis_data, briggs_robust, local_cell_lambda(pb, hdr), mode=briggs_mode)
         self.pb = pb
         self.grid = grid
         self.sd = sd
