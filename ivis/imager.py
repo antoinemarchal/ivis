@@ -49,7 +49,14 @@ class Imager3D:
                  init_params, max_its, lambda_sd, positivity,
                  cost_device="auto", optim_device="auto", beam_workers=0,
                  positivity_floor=None, positivity_floor_warmup_iterations=None,
-                 briggs_robust=None, briggs_mode="block"):
+                 briggs_robust=None, briggs_mode="block",
+                 sd_padding_fraction=0.0):
+
+        # Image boundary of the single-dish term (ivis.models.operators.single_dish). Default 0 = the legacy circular FFT of the tapered image.
+        # sd_padding_fraction > 0: padded linear convolution, no taper, the model mirrored outside the image.
+        if sd_padding_fraction < 0 or sd_padding_fraction > 1.0:
+            raise ValueError("sd_padding_fraction must be in [0, 1] (0 = legacy circular term)")
+        self.sd_padding_fraction = float(sd_padding_fraction)
 
         # Briggs (robust) weighting is a reweighting of the data, not part of a model: it only rewrites sigma_I, through which every model uses the weights.
         # None = natural weighting (unchanged). The uv cell is that of the local NUFFT image (the beam images in pb), not a parameter.
@@ -282,6 +289,9 @@ class Imager3D:
             beam_workers=self.beam_workers,
             **image_terms,
         )
+        # only passed when used: the legacy objective calls are unchanged
+        if self.sd_padding_fraction > 0:
+            params.update(sd_padding_fraction=self.sd_padding_fraction)
 
         param_shape = self.init_params.shape
 

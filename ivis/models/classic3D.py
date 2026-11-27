@@ -11,6 +11,7 @@ from ivis.models.operators import (
     resolve_pb_grid_lists,
 )
 from ivis.models.utils.gpu import print_gpu_memory
+from ivis.models.operators import single_dish as _sdt
 
 
 class Classic3D(BaseModel):
@@ -222,6 +223,7 @@ class Classic3D(BaseModel):
         fftkernel=None,
         beam_workers=4,
         verbose=False,
+        sd_padding_fraction=0.0,
         **_,
     ):
         x.requires_grad_(True)
@@ -267,7 +269,19 @@ class Classic3D(BaseModel):
 
             del model_vis, vis_real, vis_imag, sig, residual_real, residual_imag, J, block_loss
 
-        if lambda_sd > 0.0 and fftsd is not None:
+        scale_sd = cell_size**2
+        pad_sd = lambda_sd > 0.0 and fftsd is not None and sd_padding_fraction > 0
+        if pad_sd:
+            # padded, untapered SD term (ivis.models.operators.single_dish); the gradient comes from autograd. The regulariser below is unchanged.
+            for c in range(x.shape[0]):
+                fftsd_c = fftsd[c] if fftsd.ndim == x.ndim else fftsd
+                fftbeam_c = fftbeam[c] if fftbeam.ndim == x.ndim else fftbeam
+                term = _sdt.sd_term(self, fftsd_c, fftbeam_c, scale_sd, sd_padding_fraction, device)
+                Lsd = term.loss(x[c], lambda_sd)
+                Lsd.backward()
+                loss_value = loss_value + Lsd.detach()
+                del Lsd
+        if lambda_sd > 0.0 and fftsd is not None and not pad_sd:
             fftsd_t = torch.from_numpy(fftsd).to(device)
             fftbeam_t = torch.from_numpy(fftbeam).to(device)
             tapper_t = torch.from_numpy(tapper).to(device)

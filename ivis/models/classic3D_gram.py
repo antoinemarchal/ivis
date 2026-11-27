@@ -60,6 +60,7 @@ from scipy.fft import next_fast_len
 
 from ivis.logger import logger
 from ivis.models.classic3D import Classic3D
+from ivis.models.operators import single_dish as _sdt
 from ivis.models.operators.geometry import resolve_pb_grid_lists, uvw_to_radpix
 
 try:
@@ -394,6 +395,7 @@ class Classic3D_gram(Classic3D):
         self._gram_cache = None
         self._static_tensors.clear()
         self._interp_cache.clear()
+        getattr(self, "_sd_terms", {}).clear()
 
     def _check_budget(self, nbytes):
         if self.max_cache_bytes is not None and nbytes > self.max_cache_bytes:
@@ -672,16 +674,19 @@ class Classic3D_gram(Classic3D):
     @torch.no_grad()
     def _regularizer_terms(self, x, *, compute_grad, cell_size,
                            fftsd=None, fftbeam=None, tapper=None, lambda_sd=0.0,
-                           fftkernel=None, normal_only=False, **_):
+                           fftkernel=None, normal_only=False,
+                           sd_padding_fraction=0.0, **_):
         use_sd = lambda_sd > 0 and fftsd is not None
         use_reg = self.lambda_r > 0 and fftkernel is not None
+        pad_sd = use_sd and sd_padding_fraction > 0          # padded, untapered SD term (ivis.models.operators.single_dish); the regulariser is untouched
+        sd_legacy = use_sd and not pad_sd                    # circular FFT of the tapered image
         loss = torch.zeros((), dtype=torch.float64, device=x.device)
         grad = torch.zeros_like(x) if compute_grad else None
         if not (use_sd or use_reg):
             return loss, grad
-        if tapper is None or (use_sd and fftbeam is None):
+        if (sd_legacy or use_reg) and tapper is None or (use_sd and fftbeam is None):
             raise ValueError("Active regularizers require tapper and, for single dish, fftbeam.")
-        taper_t = self._static(tapper, x.device)
+        taper_t = self._static(tapper, x.device) if (sd_legacy or use_reg) else None
         sd_t = self._static(fftsd, x.device) if use_sd else None
         beam_t = self._static(fftbeam, x.device) if use_sd else None
         kernel_t = self._static(fftkernel, x.device) if use_reg else None
@@ -691,10 +696,19 @@ class Classic3D_gram(Classic3D):
 
         scale = float(cell_size) ** 2
         for c in range(x.shape[0]):
+            sd_grad = None
+            if pad_sd:
+                term = _sdt.sd_term(self, channel(sd_t, c), channel(beam_t, c), scale, sd_padding_fraction, x.device)
+                value, sd_grad = term.loss_grad(x[c], lambda_sd, compute_grad, subtract_target=not normal_only)
+                loss += value
+            if not (sd_legacy or use_reg):
+                if compute_grad:
+                    grad[c].copy_(sd_grad)
+                continue
             taper = channel(taper_t, c)
             transformed = torch.fft.fft2(x[c] * taper)
             frequency_grad = None
-            if use_sd:
+            if sd_legacy:
                 beam = channel(beam_t, c)
                 target = channel(sd_t, c)
                 residual = scale * transformed * beam
@@ -730,6 +744,8 @@ class Classic3D_gram(Classic3D):
                 backward = torch.fft.ifft2(frequency_grad, norm="forward")
                 backward.mul_(taper.conj())
                 grad[c].copy_(backward.real)
+                if sd_grad is not None:
+                    grad[c].add_(sd_grad)
                 del backward, frequency_grad
         return loss, grad
 

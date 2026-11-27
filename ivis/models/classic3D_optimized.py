@@ -47,6 +47,7 @@ def _array_identity(value: Any) -> tuple[Any, ...]:
 def _float_tensor(value: Any, device: torch.device) -> torch.Tensor:
     """Make a native-endian float32 tensor once, including FITS arrays."""
     return torch.from_numpy(np.array(value, dtype=np.float32, copy=True)).to(device)
+from ivis.models.operators import single_dish as _sdt
 
 
 class _PlanType2(torch.autograd.Function):
@@ -378,6 +379,7 @@ class Classic3D_optimized(Classic3D):
         lambda_pos=0.0,
         fftkernel=None,
         compute_grad=True,
+        sd_padding_fraction=0.0,
         **_,
     ):
         dev = torch.device(device)
@@ -430,7 +432,24 @@ class Classic3D_optimized(Classic3D):
             del grids, primary_beams, images, projected, beamed, batch_loss
 
         # Keep Classic3D's regularizers numerically and structurally unchanged.
-        if lambda_sd > 0.0 and fftsd is not None:
+        scale_sd = cell_size**2
+        pad_sd = lambda_sd > 0.0 and fftsd is not None and sd_padding_fraction > 0
+        if pad_sd:
+            # padded, untapered SD term (ivis.models.operators.single_dish); the gradient comes from autograd. The regulariser below is unchanged.
+            fftsd_t = self._static_tensor(fftsd, dev)
+            fftbeam_t = self._static_tensor(fftbeam, dev)
+            for c in range(x.shape[0]):
+                fftsd_c = fftsd_t[c] if fftsd_t.ndim == x.ndim else fftsd_t
+                fftbeam_c = fftbeam_t[c] if fftbeam_t.ndim == x.ndim else fftbeam_t
+                term = _sdt.sd_term(self, fftsd_c, fftbeam_c, scale_sd, sd_padding_fraction, dev)
+                loss = term.loss(x[c], lambda_sd)
+                if compute_grad:
+                    loss.backward()
+                    loss_value = loss_value + loss.detach()
+                else:
+                    loss_value = loss_value + loss
+
+        if lambda_sd > 0.0 and fftsd is not None and not pad_sd:
             fftsd_t = self._static_tensor(fftsd, dev)
             fftbeam_t = self._static_tensor(fftbeam, dev)
             tapper_t = self._static_tensor(tapper, dev)

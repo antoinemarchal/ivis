@@ -7,3 +7,4 @@ from .reprojection import (
     forward_reprojection_with_primary_beam,
     get_reprojection_interp_cache,
 )
+from .single_dish import SDTerm, sd_term
