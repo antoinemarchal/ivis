@@ -192,6 +192,7 @@ def test_local_fista_matches_full(device, dtype):
         results.append(optimize_torch_fista(
             model=model, x_init=np.zeros_like(x), dtype=dtype, max_its=20,
             cost_dev=torch.device(device), optim_dev=torch.device(device), params=params,
-            positivity=True, initial_step=1e-3, loss_only_line_search=True))
+            positivity=True, initial_step=1e-3, loss_only_line_search=True,
+            step_mode='adaptive', line_search_tolerance=0.0))
     tolerance = 2e-4 if dtype == torch.float32 else 1e-9
     assert np.linalg.norm(results[0] - results[1]) / np.linalg.norm(results[0]) < tolerance

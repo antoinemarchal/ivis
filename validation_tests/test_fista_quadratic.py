@@ -28,7 +28,8 @@ def solve(model, initial, **kwargs):
     options = dict(model=model, x_init=initial, dtype=torch.float64,
                    max_its=5, cost_dev=torch.device('cpu'),
                    optim_dev=torch.device('cpu'), params={}, initial_step=0.02,
-                   grow_factor=1.0, loss_only_line_search=True)
+                   grow_factor=1.0, loss_only_line_search=True,
+                   step_mode='adaptive', line_search_tolerance=0.0)       # these tests are about the adaptive step as it was before the step options
     options.update(kwargs)
     return optimize_torch_fista(**options)
 

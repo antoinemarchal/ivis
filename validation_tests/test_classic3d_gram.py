@@ -182,7 +182,8 @@ def test_fista(positivity, loss_only, quadratic_reuse):
     result = optimize_torch_fista(model=model, x_init=init, dtype=torch.float64,
         max_its=30, cost_dev=torch.device('cpu'), optim_dev=torch.device('cpu'),
         params=params, positivity=positivity, initial_step=1e-3,
-        loss_only_line_search=loss_only, quadratic_gradient_reuse=quadratic_reuse)
+        loss_only_line_search=loss_only, quadratic_gradient_reuse=quadratic_reuse,
+        step_mode='adaptive', line_search_tolerance=0.0)
     final_f, _ = evaluate(model, result, params, torch.float64)
     assert final_f < initial_f
     assert np.isfinite(result).all()
@@ -209,7 +210,8 @@ def test_fista_quadratic_reuse_matches_original(padding_fraction, dtype, positiv
             model=model, x_init=np.zeros_like(x), dtype=dtype, max_its=20,
             cost_dev=torch.device(device), optim_dev=torch.device(device),
             params=params, positivity=positivity, initial_step=1e-3,
-            loss_only_line_search=True, quadratic_gradient_reuse=reuse))
+            loss_only_line_search=True, quadratic_gradient_reuse=reuse,
+            step_mode='adaptive', line_search_tolerance=0.0))
     if dtype == torch.float64:
         np.testing.assert_allclose(results[1], results[0], rtol=1e-10, atol=1e-10)
     else:

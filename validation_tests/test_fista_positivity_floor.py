@@ -26,7 +26,8 @@ class Separable:
 def solve(model, initial, **kwargs):
     options = dict(model=model, x_init=initial, dtype=torch.float64, max_its=300,
                    cost_dev=torch.device('cpu'), optim_dev=torch.device('cpu'), params={},
-                   initial_step=0.5, grow_factor=1.0, positivity=True)
+                   initial_step=0.5, grow_factor=1.0, positivity=True,
+                   step_mode='adaptive', line_search_tolerance=0.0)       # the schedule tests are about the adaptive step as it was before the step options
     options.update(kwargs)
     return optimize_torch_fista(**options)
 
