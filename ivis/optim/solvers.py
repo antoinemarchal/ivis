@@ -289,7 +289,7 @@ def optimize_torch_fista(
     backtracking_factor=0.5, grow_factor=1.25, loss_only_line_search=False,
     quadratic_gradient_reuse=None, positivity_floor=None,
     positivity_floor_warmup_iterations=None,
-    step_mode="adaptive", step_factor=0.85, fixed_step=None, line_search_tolerance=0.05,
+    step_mode="fixed", step_factor=0.85, fixed_step=None, line_search_tolerance=0.05,
     lipschitz_power_iters=30, lipschitz_seed=0,
 ):
     """FISTA (monotone backtracking by default; constant step with step_mode='fixed') using gradients from ``model.objective``.
@@ -321,12 +321,12 @@ def optimize_torch_fista(
 
     ``step_mode`` selects the step rule:
 
-    * ``"adaptive"`` (default of this function): the backtracking/growing step described above. A trial step is accepted when
+    * ``"adaptive"``: the backtracking/growing step described above. A trial step is accepted when
       ``loss_candidate <= majorizer + line_search_tolerance * eps * scale`` (scale = the larger of the two magnitudes, eps the working precision). In the late
       iterations that comparison is between numbers equal to round-off, so with a tolerance of 0 the accept/halve decision, and with it the step history and the noise
       level the channel ends with, can differ between runs on identical data; a small tolerance (default 0.05, about 50 times the round-off noise of the margin and far
       below its usual spacing) makes the decision reproducible and leaves the path unchanged otherwise. 0 gives the previous behaviour.
-    * ``"fixed"``: ONE constant step for the whole solve, ``fixed_step`` if given, else ``step_factor / L`` with L the largest eigenvalue of the full Hessian by a
+    * ``"fixed"`` (default): ONE constant step for the whole solve, ``fixed_step`` if given, else ``step_factor / L`` with L the largest eigenvalue of the full Hessian by a
       deterministic power iteration (``lipschitz_power_iters``, ``lipschitz_seed``). There is no accept test, no halving and no growth, so the result depends smoothly
       on the data (a small change of the visibilities gives a small change of the image) and identical runs agree. The momentum restart is kept without touching the step;
       a repeated restart that is not round-off raises an error (the step is too large). ``step_factor`` (default 0.85) must stay below 1. A constant step gives a

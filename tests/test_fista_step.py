@@ -57,19 +57,19 @@ LEGACY_WARMUP = np.array([0.4294174842882509, 0.17564103503660633, 0.31758518098
 
 def test_tolerance_zero_is_the_previous_adaptive_solver_bit_for_bit():
     m = Quad()
-    np.testing.assert_allclose(run(m, line_search_tolerance=0.0).reshape(-1), LEGACY, rtol=1e-12, atol=1e-15)
-    np.testing.assert_allclose(run(m, line_search_tolerance=0.0, positivity_floor_warmup_iterations=45).reshape(-1), LEGACY_WARMUP, rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(run(m, step_mode="adaptive", line_search_tolerance=0.0).reshape(-1), LEGACY, rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(run(m, step_mode="adaptive", line_search_tolerance=0.0, positivity_floor_warmup_iterations=45).reshape(-1), LEGACY_WARMUP, rtol=1e-12, atol=1e-15)
 
 
-def test_adaptive_defaults_are_the_documented_ones():
+def test_defaults_are_the_documented_ones():
     m = Quad()
-    assert np.array_equal(run(m), run(m, step_mode="adaptive", line_search_tolerance=0.05))
-    assert np.array_equal(run(m, step_mode="fixed"), run(m, step_mode="fixed", step_factor=0.85))
+    assert np.array_equal(run(m), run(m, step_mode="fixed", step_factor=0.85))                                  # the default is the constant step 0.85 / L
+    assert np.array_equal(run(m, step_mode="adaptive"), run(m, step_mode="adaptive", line_search_tolerance=0.05))   # and the adaptive step carries the tolerance 0.05
 
 
 def test_adaptive_with_tolerance_reaches_the_same_minimiser_as_without():
     m = Quad()
-    a, b = run(m, its=3000, line_search_tolerance=0.0), run(m, its=3000)
+    a, b = run(m, its=3000, step_mode="adaptive", line_search_tolerance=0.0), run(m, its=3000, step_mode="adaptive")
     assert np.linalg.norm(a - b) / np.linalg.norm(a) < 1e-5
 
 
@@ -98,7 +98,7 @@ def test_models_that_are_not_a_fixed_quadratic_are_refused():
 
 def test_fixed_step_reaches_the_adaptive_minimiser_and_keeps_positivity():
     m = Quad()
-    xa, xf = run(m, its=3000), run(m, its=3000, step_mode="fixed", step_factor=0.8)
+    xa, xf = run(m, its=3000, step_mode="adaptive"), run(m, its=3000, step_mode="fixed", step_factor=0.8)
     assert np.linalg.norm(xa - xf) / np.linalg.norm(xa) < 1e-5
     assert (xf >= 0).all()
 
@@ -137,3 +137,10 @@ def test_fixed_step_with_the_positivity_schedule():
 def test_invalid_options_are_refused(kw):
     with pytest.raises(ValueError):
         run(Quad(), **kw)
+
+
+def test_fixed_step_without_quadratic_gradient_reuse():
+    m = Quad()
+    a, b = run(m, quadratic_gradient_reuse=False), run(m, quadratic_gradient_reuse=False)
+    assert np.isfinite(a).all() and np.array_equal(a, b)
+    assert np.linalg.norm(a - run(m)) / np.linalg.norm(run(m)) < 1e-6            # same iterates up to the round-off of the gradient reuse

@@ -50,6 +50,7 @@ def test_fista_loss_only_line_search_skips_candidate_gradients():
         params={},
         initial_step=0.1,
         loss_only_line_search=True,
+        step_mode="adaptive",       # the loss-only line search belongs to the adaptive step
     )
 
     assert np.isfinite(result).all()

@@ -191,7 +191,7 @@ class Imager3D:
                 initial_update=1.0e-5, backtracking_factor=0.5,
                 grow_factor=1.25, loss_only_line_search=False,
                 quadratic_gradient_reuse=None, fast_setup=False,
-                step_mode="adaptive", step_factor=0.85, fixed_step=None,
+                step_mode="fixed", step_factor=0.85, fixed_step=None,
                 line_search_tolerance=0.05, lipschitz_power_iters=30):
         """
         Devices
@@ -215,15 +215,15 @@ class Imager3D:
         Classic3D_gram). Set it to False to use the original FISTA path,
         where ``loss_only_line_search`` can skip candidate gradients.
 
-        FISTA step rule: ``step_mode="adaptive"`` (default here) uses the
+        FISTA step rule: ``step_mode="fixed"`` (default) uses one constant
+        step ``step_factor / L`` (default factor 0.85, L the largest Hessian
+        eigenvalue by a deterministic power iteration of
+        ``lipschitz_power_iters`` steps) or ``fixed_step`` when given: no
+        accept test, so identical runs agree and a small change of the data
+        gives a small change of the image. ``step_mode="adaptive"`` uses the
         backtracking/growing step; ``line_search_tolerance`` (default 0.05,
         in units of the working-precision round-off; 0 = no tolerance) makes
-        its accept/halve decisions reproducible between identical runs.
-        ``step_mode="fixed"`` uses one constant step ``step_factor / L``
-        (default factor 0.85, L the largest Hessian eigenvalue by a
-        deterministic power iteration of ``lipschitz_power_iters`` steps) or
-        ``fixed_step`` when given: no accept test, so a small change of the
-        data gives a small change of the image. See
+        its accept/halve decisions reproducible between identical runs. See
         ``ivis.optim.solvers.optimize_torch_fista``.
 
         Notes
