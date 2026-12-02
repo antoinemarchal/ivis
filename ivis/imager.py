@@ -190,7 +190,9 @@ class Imager3D:
                 history_size=10, dtype=torch.float32, initial_step=None,
                 initial_update=1.0e-5, backtracking_factor=0.5,
                 grow_factor=1.25, loss_only_line_search=False,
-                quadratic_gradient_reuse=None, fast_setup=False):
+                quadratic_gradient_reuse=None, fast_setup=False,
+                step_mode="adaptive", step_factor=0.85, fixed_step=None,
+                line_search_tolerance=0.05, lipschitz_power_iters=30):
         """
         Devices
         -------
@@ -212,6 +214,17 @@ class Imager3D:
         enabled for models declaring a fixed quadratic objective (including
         Classic3D_gram). Set it to False to use the original FISTA path,
         where ``loss_only_line_search`` can skip candidate gradients.
+
+        FISTA step rule: ``step_mode="adaptive"`` (default here) uses the
+        backtracking/growing step; ``line_search_tolerance`` (default 0.05,
+        in units of the working-precision round-off; 0 = no tolerance) makes
+        its accept/halve decisions reproducible between identical runs.
+        ``step_mode="fixed"`` uses one constant step ``step_factor / L``
+        (default factor 0.85, L the largest Hessian eigenvalue by a
+        deterministic power iteration of ``lipschitz_power_iters`` steps) or
+        ``fixed_step`` when given: no accept test, so a small change of the
+        data gives a small change of the image. See
+        ``ivis.optim.solvers.optimize_torch_fista``.
 
         Notes
         -----
@@ -313,6 +326,11 @@ class Imager3D:
                 grow_factor=grow_factor,
                 loss_only_line_search=loss_only_line_search,
                 quadratic_gradient_reuse=quadratic_gradient_reuse,
+                step_mode=step_mode,
+                step_factor=step_factor,
+                fixed_step=fixed_step,
+                line_search_tolerance=line_search_tolerance,
+                lipschitz_power_iters=lipschitz_power_iters,
             )
             result = flat.reshape(param_shape)
         elif solver_name == "L-BFGS-B":

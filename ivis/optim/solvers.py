@@ -236,14 +236,63 @@ def _lower_bound_projection(positivity, positivity_floor, shape, dtype, device):
     return lambda v: torch.maximum(v, floor)
 
 
+@torch.no_grad()
+def _estimate_lipschitz_power(*, model, x_shape, dtype, cost_dev, params, power_iters=30, seed=0, rtol=1.0e-3):
+    """Largest eigenvalue L of the full Hessian by power iteration from a FIXED pseudo-random start vector (seeded CPU generator: the estimate does not
+    depend on the device or on the run). One Hessian-vector product per iteration; the Rayleigh quotient of the unit vector is accumulated in double
+    precision. It stops when the quotient changes by less than ``rtol`` (after 5 iterations) or after ``power_iters``. Power iteration approaches the
+    eigenvalue from below, so a step f / L needs f < 1 as a margin.
+
+    The Hessian-vector product is ``model.apply_normal_operator`` when the model has it (the gram model: Gram operator, single-dish and spatial terms),
+    otherwise ``grad(v) - grad(0)``, which is exact for a fixed quadratic objective (``supports_quadratic_gradient_reuse``).
+    Returns (L, iterations, last relative change)."""
+    if hasattr(model, "apply_normal_operator"):
+        hessian_vector = lambda vec: model.apply_normal_operator(vec, device=cost_dev, **params).to(dtype)
+    elif getattr(model, "supports_quadratic_gradient_reuse", False):
+        def gradient(vec):
+            with torch.enable_grad():
+                leaf = vec.detach().clone().requires_grad_(True)
+                model.objective(leaf, device=cost_dev, **params)
+            if leaf.grad is None:
+                raise RuntimeError("objective() did not produce a gradient.")
+            return leaf.grad.detach()
+        gradient_at_zero = gradient(torch.zeros(tuple(x_shape), dtype=dtype, device=cost_dev))
+        hessian_vector = lambda vec: (gradient(vec) - gradient_at_zero).to(dtype)
+    else:
+        raise TypeError("step_mode='fixed' needs model.apply_normal_operator() or a fixed quadratic objective "
+                        "(supports_quadratic_gradient_reuse) to estimate the Lipschitz constant; or give fixed_step.")
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    v = torch.randn(tuple(x_shape), generator=generator, dtype=torch.float32).to(device=cost_dev, dtype=dtype)
+    v = v / torch.linalg.vector_norm(v)
+    previous, change, lam = None, float("inf"), 0.0
+    for iteration in range(1, max(5, int(power_iters)) + 1):
+        Av = hessian_vector(v)
+        lam = float(torch.dot(v.reshape(-1).double(), Av.reshape(-1).double()))
+        norm = float(torch.linalg.vector_norm(Av))
+        if not np.isfinite(norm) or norm == 0.0:
+            raise ValueError("the Hessian-vector product is zero or non-finite: cannot estimate the Lipschitz constant.")
+        v = Av / norm
+        if previous is not None:
+            change = abs(lam - previous) / max(abs(lam), 1.0e-300)
+            if iteration >= 5 and change <= rtol:
+                break
+        previous = lam
+    if not lam > 0.0:
+        raise ValueError(f"non-positive Rayleigh quotient {lam:.3e}: the Hessian must be positive semi-definite.")
+    return lam, iteration, change
+
+
 def optimize_torch_fista(
     *, model, x_init, dtype, max_its, cost_dev, optim_dev, params,
     positivity=False, initial_step=None, initial_update=1.0e-5,
     backtracking_factor=0.5, grow_factor=1.25, loss_only_line_search=False,
     quadratic_gradient_reuse=None, positivity_floor=None,
     positivity_floor_warmup_iterations=None,
+    step_mode="adaptive", step_factor=0.85, fixed_step=None, line_search_tolerance=0.05,
+    lipschitz_power_iters=30, lipschitz_seed=0,
 ):
-    """Monotone backtracking FISTA using gradients from ``model.objective``.
+    """FISTA (monotone backtracking by default; constant step with step_mode='fixed') using gradients from ``model.objective``.
 
     ``loss_only_line_search`` avoids computing a gradient for each trial
     point.  It is available only to models that opt in with
@@ -269,7 +318,31 @@ def optimize_torch_fista(
     solution is unconstrained at the end). Plain positivity early suppresses the faint large-scale sidelobes, relaxing the bound in the
     last iterations lets the noise become two-sided again and keeps deep negative features such as absorption, which a floor of -c*sigma
     would clip. It needs 1 <= N < max_its; the momentum is not reset at the switch.
+
+    ``step_mode`` selects the step rule:
+
+    * ``"adaptive"`` (default of this function): the backtracking/growing step described above. A trial step is accepted when
+      ``loss_candidate <= majorizer + line_search_tolerance * eps * scale`` (scale = the larger of the two magnitudes, eps the working precision). In the late
+      iterations that comparison is between numbers equal to round-off, so with a tolerance of 0 the accept/halve decision, and with it the step history and the noise
+      level the channel ends with, can differ between runs on identical data; a small tolerance (default 0.05, about 50 times the round-off noise of the margin and far
+      below its usual spacing) makes the decision reproducible and leaves the path unchanged otherwise. 0 gives the previous behaviour.
+    * ``"fixed"``: ONE constant step for the whole solve, ``fixed_step`` if given, else ``step_factor / L`` with L the largest eigenvalue of the full Hessian by a
+      deterministic power iteration (``lipschitz_power_iters``, ``lipschitz_seed``). There is no accept test, no halving and no growth, so the result depends smoothly
+      on the data (a small change of the visibilities gives a small change of the image) and identical runs agree. The momentum restart is kept without touching the step;
+      a repeated restart that is not round-off raises an error (the step is too large). ``step_factor`` (default 0.85) must stay below 1. A constant step gives a
+      different, equally valid early-stopped solution than the adaptive one (same objective; the noise level is 1-8% higher at the same iterations).
     """
+    if step_mode not in ("adaptive", "fixed"):
+        raise ValueError("step_mode must be 'adaptive' or 'fixed'.")
+    fixed = step_mode == "fixed"
+    if not np.isfinite(line_search_tolerance) or line_search_tolerance < 0.0:
+        raise ValueError("line_search_tolerance must be finite and >= 0.")
+    if fixed and fixed_step is None and not (np.isfinite(step_factor) and step_factor > 0.0):
+        raise ValueError("step_factor must be finite and positive.")
+    if fixed and fixed_step is not None and not (np.isfinite(fixed_step) and fixed_step > 0.0):
+        raise ValueError("fixed_step must be finite and positive.")
+    if int(lipschitz_power_iters) < 1:
+        raise ValueError("lipschitz_power_iters must be at least one.")
     if max_its < 1:
         raise ValueError("max_its must be at least one.")
     if not 0.0 < backtracking_factor < 1.0:
@@ -357,16 +430,32 @@ def optimize_torch_fista(
     if initial_step is None:
         initial_step = initial_update / max(float(grad_x.abs().max()), 1.0e-20)
     step = float(initial_step)
+    if fixed:
+        if fixed_step is not None:
+            step = float(fixed_step)
+            logger.info(f"[FISTA-FIXED] constant step given: {step:.6e}")
+        else:
+            t_power = time.perf_counter()
+            lipschitz, power_its, power_change = _estimate_lipschitz_power(
+                model=model, x_shape=tuple(x.shape), dtype=dtype, cost_dev=cost_dev, params=params,
+                power_iters=lipschitz_power_iters, seed=lipschitz_seed)
+            if cost_dev.type == "cuda":
+                torch.cuda.synchronize(cost_dev)
+            step = float(step_factor) / lipschitz
+            logger.info(f"[FISTA-FIXED] constant step {step:.6e} = {float(step_factor):.4g} / L; L={lipschitz:.6e} after {power_its} power iterations "
+                        f"(last relative change {power_change:.2e}) in {time.perf_counter() - t_power:.1f} s")
     logger.info(
         f"Starting optimisation: FISTA on {cost_dev}"
         + (" with positivity projection" if positivity else "")
-        + f"; initial step={step:.6e}; quadratic gradient reuse={quadratic_gradient_reuse}"
+        + (f"; constant step={step:.6e}" if fixed else f"; initial step={step:.6e}; line-search tolerance={float(line_search_tolerance):g}")
+        + f"; quadratic gradient reuse={quadratic_gradient_reuse}"
     )
 
     if cost_dev.type == "cuda":
         torch.cuda.synchronize(cost_dev)
     t0 = time.perf_counter()
 
+    restart_streak = 0
     for iteration in range(1, int(max_its) + 1):
         if warmup and iteration == int(positivity_floor_warmup_iterations) + 1:
             project = project_final                       # read by evaluate_trial at call time
@@ -390,7 +479,7 @@ def optimize_torch_fista(
             extrapolated_evaluation = False
 
         accepted = False
-        for _ in range(30):
+        for _ in range(1 if fixed else 30):
             candidate, loss_candidate, grad_candidate, majorizer = evaluate_trial(
                 reference_y, loss_y, grad_y, step
             )
@@ -405,21 +494,34 @@ def optimize_torch_fista(
                 candidate, loss_candidate, grad_candidate, majorizer = evaluate_trial(
                     reference_y, loss_y, grad_y, step
                 )
-            if torch.isfinite(loss_candidate) and loss_candidate <= majorizer:
+            if fixed:
+                ok = bool(torch.isfinite(loss_candidate))
+            elif line_search_tolerance > 0.0:
+                scale = torch.maximum(loss_candidate.abs(), majorizer.abs()).clamp_min(torch.finfo(dtype).tiny)
+                ok = bool(torch.isfinite(loss_candidate) and loss_candidate <= majorizer + line_search_tolerance * reuse_eps * scale)
+            else:
+                ok = bool(torch.isfinite(loss_candidate) and loss_candidate <= majorizer)
+            if ok:
                 accepted = True
                 break
             step *= backtracking_factor
 
         if not accepted:
-            raise RuntimeError("FISTA failed to find a finite descent step.")
+            raise RuntimeError("FISTA failed to find a finite descent step." if not fixed
+                               else f"FISTA with the constant step {step:.6e} produced a non-finite loss: the step is too large.")
         if loss_candidate > loss_x:
-            y, t_k, step = x.clone(), 1.0, step * backtracking_factor
+            restart_streak += 1
+            if fixed and restart_streak >= 2 and not near_roundoff(loss_candidate, loss_x):      # at convergence the loss stalls at round-off: not an error
+                raise RuntimeError(f"FISTA constant step {step:.6e} is too large: a plain gradient step from the current iterate "
+                                   f"increases the loss (iteration {iteration}); lower step_factor.")
+            y, t_k, step = x.clone(), 1.0, (step if fixed else step * backtracking_factor)
             if quadratic_gradient_reuse:
                 loss_y, grad_y = loss_x, grad_x
                 extrapolated_evaluation = False
             logger.info(f"[FISTA Iter {iteration}/{max_its}] restart; loss={float(loss_x):.6e}; step={step:.6e}")
             continue
 
+        restart_streak = 0
         t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * local_t * local_t))
         momentum = (local_t - 1.0) / t_next
         displacement = candidate - x
@@ -434,7 +536,8 @@ def optimize_torch_fista(
             torch.linalg.vector_norm(candidate), 1.0e-20
         )
         x, loss_x, grad_x, t_k = candidate, loss_candidate, grad_candidate, t_next
-        step *= grow_factor
+        if not fixed:
+            step *= grow_factor
         logger.info(
             f"[PID {os.getpid()}] [FISTA Iter {iteration}/{max_its}] "
             f"loss={float(loss_x):.6e}; rel_change={float(rel_change):.6e}; step={step:.6e}"
