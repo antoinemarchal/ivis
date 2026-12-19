@@ -527,8 +527,10 @@ class DataProcessor:
                 hdr_pb["CDELT2"] = hdr["CDELT2"]
                 hdr_pb["NAXIS1"] = shape_out[0]
                 hdr_pb["NAXIS2"] = shape_out[1]
-                hdr_pb["CRPIX1"] = int(hdr_pb["NAXIS1"] / 2)
-                hdr_pb["CRPIX2"] = int(hdr_pb["NAXIS2"] / 2)
+                # finufft (modeord=0) puts the zero-phase pixel at 0-based index N // 2,
+                # which is FITS pixel N // 2 + 1. The phase centre (CRVAL) must sit there.
+                hdr_pb["CRPIX1"] = hdr_pb["NAXIS1"] // 2 + 1
+                hdr_pb["CRPIX2"] = hdr_pb["NAXIS2"] // 2 + 1
             
                 #Reproj
                 w_pb = dutils.wcs2D(hdr_pb)
