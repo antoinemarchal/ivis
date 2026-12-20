@@ -795,6 +795,7 @@ def iter_blocks_channel_slabs(
     uvmin: float = 0.0,
     uvmax: float = float("inf"),
     chan_sel=None,
+    rest_freq: float = 1.42040575177e9, # HI rest frequency as default value in unit of Hz
     slab: int = 64,
     keep_autocorr: bool = False,
     prefer_weight_spectrum: bool = True,
@@ -917,6 +918,7 @@ def iter_blocks_chan_beam_via_slabs(
     uvmin: float = 0.0,
     uvmax: float = float("inf"),
     chan_sel=None,
+    rest_freq: float = 1.42040575177e9, # HI rest frequency as default value in unit of Hz
     slab: int = 64,
     keep_autocorr: bool = False,
     prefer_weight_spectrum: bool = True,
