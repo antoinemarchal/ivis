@@ -494,7 +494,7 @@ class DataProcessor:
             raise FileNotFoundError(f"No beam FITS found for path_beams={p}")
         
         n_beams = len(filenames)
-        logger.info("number of beams:", n_beams)
+        logger.info("number of beams: %d", n_beams)
         #compute shape of scaled primary beam
         logger.info("using {} to rescale the PB with cell_size of target hdr".format(filenames[0]))
         hdr_pb = fits.open(filenames[0])[0].header
@@ -502,7 +502,7 @@ class DataProcessor:
 
         #ratio cell_size
         ratio = hdr_pb["CDELT2"] / hdr["CDELT2"]
-        logger.info("ratio pixel size PB and target: ", ratio)
+        logger.info("ratio pixel size PB and target: %s", ratio)
         shape_out = (int(hdr_pb["NAXIS1"]*ratio),int(hdr_pb["NAXIS2"]*ratio))
 
         #init interpolation grid
@@ -527,8 +527,10 @@ class DataProcessor:
                 hdr_pb["CDELT2"] = hdr["CDELT2"]
                 hdr_pb["NAXIS1"] = shape_out[0]
                 hdr_pb["NAXIS2"] = shape_out[1]
-                hdr_pb["CRPIX1"] = int(hdr_pb["NAXIS1"] / 2)
-                hdr_pb["CRPIX2"] = int(hdr_pb["NAXIS2"] / 2)
+                # finufft (modeord=0) puts the zero-phase pixel at 0-based index N // 2,
+                # which is FITS pixel N // 2 + 1. The phase centre (CRVAL) must sit there.
+                hdr_pb["CRPIX1"] = hdr_pb["NAXIS1"] // 2 + 1
+                hdr_pb["CRPIX2"] = hdr_pb["NAXIS2"] // 2 + 1
             
                 #Reproj
                 w_pb = dutils.wcs2D(hdr_pb)
