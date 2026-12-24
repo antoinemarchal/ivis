@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import os, re, glob, contextlib, numpy as np
+import os, re, glob, contextlib, functools, numpy as np
 from dataclasses import dataclass
 from typing import Iterator, Tuple, List, Union, Sequence, Optional
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -262,12 +262,40 @@ def _normalize_beam_sel(beam_sel, nbeam_total: int) -> np.ndarray:
 
 # ----------------------------- Public loader ------------------------------
 
+def _stokes_i_factor(stokes_i: str) -> float:
+    """Factor on (XX + YY): "mean" gives I = (XX + YY) / 2, "sum" gives I = XX + YY (ASKAPsoft)."""
+    factors = {"mean": 0.5, "sum": 1.0}
+    if stokes_i not in factors:
+        raise ValueError(f'stokes_i must be "mean" or "sum", got {stokes_i!r}')
+    return factors[stokes_i]
+
+
+@functools.lru_cache(maxsize=None)   # once per MS, not once per slab
+def _warn_if_askap_mean(ms_path: str, stokes_i: str):
+    """ASKAPsoft writes I = XX + YY, so the mean of the two holds half the flux."""
+    if stokes_i != "mean":
+        return
+    try:
+        with _quiet_tables():
+            with table(ms_path, readonly=True) as t:
+                npol = np.shape(t.getcell("DATA", 0))[-1] if t.nrows() else 0
+            with table(f"{ms_path}/OBSERVATION", readonly=True) as t:
+                names = t.getcol("TELESCOPE_NAME") if t.nrows() else []
+    except RuntimeError:   # only a check: never stop a read
+        return
+    if npol > 1 and "ASKAP" in [str(n).strip().upper() for n in names]:
+        logger.warning('ASKAP data read as I = (XX + YY) / 2, which is half the flux: ASKAPsoft defines I = XX + YY. '
+                       'Pass stokes_i="sum" to the reader, unless DATA already holds the factor of 2.')
+
+
 def _read_one_ms(ms_path: str,
                  chan_idx: np.ndarray,
                  keep_autocorr: bool,
-                 prefer_weight_spectrum: bool):
+                 prefer_weight_spectrum: bool,
+                 factor: float = 0.5):
     """
     Worker: read a single .ms, return per-beam arrays (no UV filtering here).
+    I = factor * (XX + YY).
     """
     logger.info(f"    [MS] Opening: {ms_path}")
 
@@ -326,16 +354,16 @@ def _read_one_ms(ms_path: str,
             sI = np.repeat(row_sig[:, None], nchan_chk, 1)
     else:
         p0, p1 = 0, -1
-        I  = 0.5 * (DATA[..., p0] + DATA[..., p1])
+        I  = factor * (DATA[..., p0] + DATA[..., p1])
         fI = (FLAG[..., p0] | FLAG[..., p1])
         if has_ws:
             eps  = 1e-12
             sig0 = 1.0 / np.sqrt(np.maximum(W[..., p0], eps))
             sig1 = 1.0 / np.sqrt(np.maximum(W[..., p1], eps))
-            sI = 0.5 * np.sqrt(sig0**2 + sig1**2)
+            sI = factor * np.sqrt(sig0**2 + sig1**2)
         else:
             row_sig0 = SIGMA[:, p0]; row_sig1 = SIGMA[:, p1]
-            row_sI   = 0.5 * np.sqrt(row_sig0**2 + row_sig1**2)
+            row_sI   = factor * np.sqrt(row_sig0**2 + row_sig1**2)
             sI = np.repeat(row_sI[:, None], nchan_chk, 1)
 
     center = _phasecenter(ms_path)
@@ -367,6 +395,7 @@ def read_ms_block_I(
     target_center: "SkyCoord | None" = None,
     target_radius: "Angle | u.Quantity | float | None" = None,  # float ⇒ degrees
     beam_sel=None,   # NEW: int | list[int] | slice | None
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> "VisIData":
     """
     Load a directory of .ms files (one per beam) into an I-only, channel-major VisIData.
@@ -381,6 +410,8 @@ def read_ms_block_I(
 
     sel = _normalize_beam_sel(beam_sel, nbeam_total) 
     ms_list = [ms_list[i] for i in sel]              
+    factor = _stokes_i_factor(stokes_i)
+    _warn_if_askap_mean(ms_list[0], stokes_i)
 
     logger.info(
         f"[BLOCK] Loading {len(ms_list)}/{nbeam_total} beam(s) from: {ms_dir} "
@@ -444,7 +475,7 @@ def read_ms_block_I(
         logger.info(f"[BLOCK] Parallel read with {n_workers} workers (order-preserving; selective)")
         ctx = get_context("fork")  # 'spawn' on Windows
         with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
-            futs = {ex.submit(_read_one_ms, ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum): i
+            futs = {ex.submit(_read_one_ms, ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, factor): i
                     for i in range(nbeam) if keep_mask[i]}
             for fut in as_completed(futs):
                 i = futs[fut]
@@ -456,7 +487,7 @@ def read_ms_block_I(
         for i in range(nbeam):
             if not keep_mask[i]:
                 continue  # leave None -> empty slot
-            out = _read_one_ms(ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum)
+            out = _read_one_ms(ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, factor)
             uu_list[i] = out["uu"]; vv_list[i] = out["vv"]; ww_list[i] = out["ww"]
             I_list[i]  = out["I"];  sI_list[i] = out["sI"];  fI_list[i] = out["fI"]
 
@@ -546,6 +577,7 @@ def read_ms_blocks_I(
     target_radius: "Angle | u.Quantity | float | None" = None,
     center_tol_deg: float = 1e-12,      # tolerance for center equality when mode="merge"
     beam_sel=None, 
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> "VisIData | List[VisIData]":
     """
     Load multiple ``blocks`` of observations located under ``ms_root``, then either:
@@ -585,7 +617,8 @@ def read_ms_blocks_I(
             n_workers=n_workers,
             target_center=target_center,
             target_radius=target_radius,
-            beam_sel=beam_sel
+            beam_sel=beam_sel,
+            stokes_i=stokes_i
         )
         blocks.append(vi)
 
@@ -709,7 +742,8 @@ def iter_channel_slabs(
     keep_autocorr: bool = False,
     prefer_weight_spectrum: bool = True,
     n_workers: int = 0,               # 0/1 = serial; >1 = parallel per-MS
-    beam_sel=None
+    beam_sel=None,
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> Iterator[Tuple[int, int, VisIData]]:
     """
     Yield contiguous channel slabs so you can stream a big cube with low RAM.
@@ -754,7 +788,8 @@ def iter_channel_slabs(
             keep_autocorr=keep_autocorr,
             prefer_weight_spectrum=prefer_weight_spectrum,
             n_workers=n_workers,            
-            beam_sel=beam_sel
+            beam_sel=beam_sel,
+            stokes_i=stokes_i
         )
         yield start, stop, visI
         i = j
@@ -768,7 +803,8 @@ def iter_blocks_chan_beam_I(
     keep_autocorr: bool = False,
     prefer_weight_spectrum: bool = True,
     n_workers: int = 0,               # 0/1 = serial; >1 = parallel per-MS
-    beam_sel = None
+    beam_sel = None,
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ):
     """
     Stream over (block_index, c, b, I, sI, uu, vv, ww) without concatenating.
@@ -784,7 +820,8 @@ def iter_blocks_chan_beam_I(
             keep_autocorr=keep_autocorr,
             prefer_weight_spectrum=prefer_weight_spectrum,
             n_workers=n_workers,
-            beam_sel=beam_sel
+            beam_sel=beam_sel,
+            stokes_i=stokes_i
         )
         for c, b, I, sI, uu, vv, ww in vis.iter_chan_beam_I():
             yield bi, c, b, I, sI, uu, vv, ww
@@ -800,7 +837,8 @@ def iter_blocks_channel_slabs(
     prefer_weight_spectrum: bool = True,
     n_workers: int = 0,
     concat: bool = False,  # NEW: if True, concat slabs across blocks before yielding
-    beam_sel = None
+    beam_sel = None,
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ):
     """
     Yield slabs for each block, or concatenated slabs if concat=True.
@@ -826,7 +864,8 @@ def iter_blocks_channel_slabs(
                 keep_autocorr=keep_autocorr,
                 prefer_weight_spectrum=prefer_weight_spectrum,
                 n_workers=n_workers,
-                beam_sel=beam_sel
+                beam_sel=beam_sel,
+                stokes_i=stokes_i
             ):
                 yield bi, bdir, c0, c1, visI
                 # caller should del visI when done
@@ -847,7 +886,8 @@ def iter_blocks_channel_slabs(
                 keep_autocorr=keep_autocorr,
                 prefer_weight_spectrum=prefer_weight_spectrum,
                 n_workers=n_workers,
-                beam_sel=beam_sel
+                beam_sel=beam_sel,
+                stokes_i=stokes_i
             ):
                 slab_accum[(c0, c1)].append(visI)
 
@@ -921,7 +961,8 @@ def iter_blocks_chan_beam_via_slabs(
     keep_autocorr: bool = False,
     prefer_weight_spectrum: bool = True,
     n_workers: int = 0,               # 0/1 = serial; >1 = parallel per-MS
-    beam_sel = None
+    beam_sel = None,
+    stokes_i: str = "mean",             # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ):
     """
     Yield (bi, c_abs, b, I, sI, uu, vv, ww), streaming through slabs per block.
@@ -938,7 +979,8 @@ def iter_blocks_chan_beam_via_slabs(
             slab=slab,
             keep_autocorr=keep_autocorr,
             prefer_weight_spectrum=prefer_weight_spectrum,
-            beam_sel=beam_sel
+            beam_sel=beam_sel,
+            stokes_i=stokes_i
         ):
             # iterate tiny chunks from the slab
             for c_rel in range(visI.data_I.shape[0]):
@@ -957,10 +999,12 @@ class CasacoreReader:
     """
 
     def __init__(self, *, prefer_weight_spectrum: bool = True,
-                 keep_autocorr: bool = False, n_workers: int = 0):
+                 keep_autocorr: bool = False, n_workers: int = 0,
+                 stokes_i: str = "mean"):
         self.prefer_weight_spectrum = prefer_weight_spectrum
         self.keep_autocorr = keep_autocorr
         self.n_workers = n_workers
+        self.stokes_i = stokes_i
 
     # --- optional helpers (not required by the Protocol) ---
     def list_ms(self, ms_dir: str) -> List[str]:
@@ -1002,6 +1046,7 @@ class CasacoreReader:
             target_center=kwargs.get("target_center"),
             target_radius=kwargs.get("target_radius"),
             beam_sel=kwargs.get("beam_sel"), 
+            stokes_i=kwargs.get("stokes_i", self.stokes_i),
         )
     
     def iter_channel_slabs(self, ms_dir: str, **kwargs) -> Iterator[Tuple[int, int, VisIData]]:
@@ -1016,6 +1061,7 @@ class CasacoreReader:
             prefer_weight_spectrum=kwargs.get("prefer_weight_spectrum", self.prefer_weight_spectrum),
             n_workers=kwargs.get("n_workers", self.n_workers),
             beam_sel=kwargs.get("beam_sel"),
+            stokes_i=kwargs.get("stokes_i", self.stokes_i),
         )
 
 # ------------------------------- demo -------------------------------------

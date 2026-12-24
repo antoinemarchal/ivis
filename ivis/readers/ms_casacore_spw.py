@@ -82,7 +82,8 @@ def _read_one_ms(ms_path: str,
                  chan_idx: np.ndarray,
                  keep_autocorr: bool,
                  prefer_weight_spectrum: bool,
-                 spw_sel: Optional[int] = None):
+                 spw_sel: Optional[int] = None,
+                 factor: float = 0.5):
     logger.info(f"    [MS] Opening: {ms_path}")
 
     with base._quiet_tables():
@@ -152,17 +153,17 @@ def _read_one_ms(ms_path: str,
             sigma_i = np.repeat(row_sig[:, None], nchan_chk, 1)
     else:
         p0, p1 = 0, -1
-        stokes_i = 0.5 * (data[..., p0] + data[..., p1])
+        stokes_i = factor * (data[..., p0] + data[..., p1])
         flag_i = (flag[..., p0] | flag[..., p1])
         if has_ws:
             eps = 1e-12
             sig0 = 1.0 / np.sqrt(np.maximum(w[..., p0], eps))
             sig1 = 1.0 / np.sqrt(np.maximum(w[..., p1], eps))
-            sigma_i = 0.5 * np.sqrt(sig0**2 + sig1**2)
+            sigma_i = factor * np.sqrt(sig0**2 + sig1**2)
         else:
             row_sig0 = sigma[:, p0]
             row_sig1 = sigma[:, p1]
-            row_sigma_i = 0.5 * np.sqrt(row_sig0**2 + row_sig1**2)
+            row_sigma_i = factor * np.sqrt(row_sig0**2 + row_sig1**2)
             sigma_i = np.repeat(row_sigma_i[:, None], nchan_chk, 1)
 
     center = base._phasecenter(ms_path)
@@ -193,12 +194,15 @@ def read_ms_block_I(
     target_radius=None,
     beam_sel=None,
     spw_sel: Optional[int] = None,
+    stokes_i: str = "mean",  # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> VisIData:
     ms_list = base._list_ms_sorted(ms_dir)
     nbeam_total = len(ms_list)
 
     sel = base._normalize_beam_sel(beam_sel, nbeam_total)
     ms_list = [ms_list[i] for i in sel]
+    factor = base._stokes_i_factor(stokes_i)
+    base._warn_if_askap_mean(ms_list[0], stokes_i)
     spw_per_ms = _normalize_spw_sel(spw_sel, nbeam_total, sel)
 
     logger.info(f"[BLOCK] Loading {len(ms_list)}/{nbeam_total} beam(s) from: {ms_dir}")
@@ -243,7 +247,7 @@ def read_ms_block_I(
         ctx = get_context("fork")
         with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
             futs = {
-                ex.submit(_read_one_ms, ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, spw_per_ms[i]): i
+                ex.submit(_read_one_ms, ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, spw_per_ms[i], factor): i
                 for i in range(nbeam) if keep_mask[i]
             }
             for fut in as_completed(futs):
@@ -260,7 +264,7 @@ def read_ms_block_I(
         for i in range(nbeam):
             if not keep_mask[i]:
                 continue
-            out = _read_one_ms(ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, spw_per_ms[i])
+            out = _read_one_ms(ms_list[i], chan_idx, keep_autocorr, prefer_weight_spectrum, spw_per_ms[i], factor)
             uu_list[i] = out["uu"]
             vv_list[i] = out["vv"]
             ww_list[i] = out["ww"]
@@ -287,7 +291,6 @@ def read_ms_block_I(
         uvw0 = uu_list[b]
         uvw1 = vv_list[b]
         uvw2 = ww_list[b]
-        stokes_i = i_list[b]
         sigma_chan = si_list[b]
         flag_chan = fi_list[b]
 
@@ -296,7 +299,7 @@ def read_ms_block_I(
         flag_chan[~in_row, :] = True
         sigma_chan[~in_row, :] = np.inf
 
-        i_cb = stokes_i.transpose(1, 0).astype(np.complex64)
+        i_cb = i_list[b].transpose(1, 0).astype(np.complex64)
         si_cb = sigma_chan.transpose(1, 0).astype(np.float32)
         fi_cb = flag_chan.transpose(1, 0).astype(bool)
 
@@ -340,6 +343,7 @@ def read_ms_blocks_I(
     center_tol_deg: float = 1e-12,
     beam_sel=None,
     spw_sel: Optional[int] = None,
+    stokes_i: str = "mean",  # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> Union[VisIData, List[VisIData]]:
     block_dirs = base._list_block_dirs(ms_root)
     if not block_dirs:
@@ -361,6 +365,7 @@ def read_ms_blocks_I(
             target_radius=target_radius,
             beam_sel=beam_sel,
             spw_sel=spw_sel,
+            stokes_i=stokes_i,
         )
         blocks.append(vi)
 
@@ -473,6 +478,7 @@ def iter_channel_slabs(
     n_workers: int = 0,
     beam_sel=None,
     spw_sel: Optional[int] = None,
+    stokes_i: str = "mean",  # "mean": I = (XX + YY) / 2; "sum": I = XX + YY, as ASKAPsoft writes it
 ) -> Iterator[Tuple[int, int, VisIData]]:
     ms_list = base._list_ms_sorted(ms_dir)
     spw_per_ms = _normalize_spw_sel(spw_sel, len(ms_list), np.arange(len(ms_list), dtype=int))
@@ -509,6 +515,7 @@ def iter_channel_slabs(
             n_workers=n_workers,
             beam_sel=beam_sel,
             spw_sel=spw_sel,
+            stokes_i=stokes_i,
         )
         yield start, stop, vis_i
         i = j
@@ -516,10 +523,12 @@ def iter_channel_slabs(
 
 class CasacoreReaderSPW:
     def __init__(self, *, prefer_weight_spectrum: bool = True,
-                 keep_autocorr: bool = False, n_workers: int = 0):
+                 keep_autocorr: bool = False, n_workers: int = 0,
+                 stokes_i: str = "mean"):
         self.prefer_weight_spectrum = prefer_weight_spectrum
         self.keep_autocorr = keep_autocorr
         self.n_workers = n_workers
+        self.stokes_i = stokes_i
 
     def list_ms(self, ms_dir: str) -> List[str]:
         return base._list_ms_sorted(ms_dir)
@@ -547,6 +556,7 @@ class CasacoreReaderSPW:
             target_radius=kwargs.get("target_radius"),
             beam_sel=kwargs.get("beam_sel"),
             spw_sel=kwargs.get("spw_sel"),
+            stokes_i=kwargs.get("stokes_i", self.stokes_i),
         )
 
     def iter_channel_slabs(self, ms_dir: str, **kwargs) -> Iterator[Tuple[int, int, VisIData]]:
@@ -562,4 +572,5 @@ class CasacoreReaderSPW:
             n_workers=kwargs.get("n_workers", self.n_workers),
             beam_sel=kwargs.get("beam_sel"),
             spw_sel=kwargs.get("spw_sel"),
+            stokes_i=kwargs.get("stokes_i", self.stokes_i),
         )
